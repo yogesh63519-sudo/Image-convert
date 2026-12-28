@@ -466,5 +466,276 @@ class MainActivity : Activity() {
                 errMsg = e.message ?: "Convert karne mein error aaya."
             }
 
-            runOnUiThread {
-                if (isFinishing || 
+                       runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                isBusy = false
+                savedFiles = outList
+                if (errMsg.isNotEmpty()) {
+                    statusText = errMsg
+                    statusIsError = true
+                } else if (outList.isEmpty()) {
+                    statusText = "File save nahi ho saki."
+                    statusIsError = true
+                } else {
+                    val loc = if (Build.VERSION.SDK_INT >= 29) "Downloads/ImageConvert folder mein save ho gaya!" else "Ready — neeche Save Copy tap karke save karo."
+                    statusText = "Done! $loc"
+                    statusIsError = false
+                }
+                renderUi()
+            }
+        }.start()
+    }
+
+    private fun countPdfPages(uri: Uri): Int = try {
+        contentResolver.openFileDescriptor(uri, "r")?.use { pfd -> PdfRenderer(pfd).use { it.pageCount } } ?: 0
+    } catch (e: SecurityException) { throw e } catch (e: Exception) { 0 }
+
+    private fun forEachPdfPage(uri: Uri, maxPages: Int, onPage: (Bitmap) -> Unit) {
+        contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+            PdfRenderer(pfd).use { r ->
+                val n = r.pageCount.coerceAtMost(maxPages)
+                for (i in 0 until n) r.openPage(i).use { p ->
+                    val scale = (1500f / p.width.coerceAtLeast(1)).coerceIn(0.6f, 2.2f)
+                    val w = (p.width * scale).roundToInt().coerceIn(100, 2000)
+                    val h = (p.height * scale).roundToInt().coerceIn(100, 2800)
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    Canvas(bmp).drawColor(Color.WHITE)
+                    p.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    try { onPage(bmp) } finally { bmp.recycle() }
+                }
+            }
+        }
+    }
+
+    private fun compressBitmap(src: Bitmap, fmt: OutFormat, defaultQ: Int, targetBytes: Long, allowPad: Boolean): Pair<ByteArray, Pair<Int, Int>> {
+        val work = if (fmt == OutFormat.JPG) flattenWhite(src) else src
+        val ownsWork = work !== src
+        try {
+            if (targetBytes <= 0L) return Pair(encode(work, fmt, defaultQ), Pair(work.width, work.height))
+            if (fmt == OutFormat.PNG) {
+                var data = encode(work, fmt, 100)
+                if (data.size.toLong() > targetBytes) {
+                    var sc = 0.80f; var lastDims = Pair(0, 0)
+                    while (sc >= 0.05f) {
+                        val nw = (work.width * sc).roundToInt().coerceAtLeast(32)
+                        val nh = (work.height * sc).roundToInt().coerceAtLeast(32)
+                        if (nw == lastDims.first && nh == lastDims.second) break
+                        val sb = Bitmap.createScaledBitmap(work, nw, nh, true)
+                        data = encode(sb, fmt, 100)
+                        if (sb !== work) sb.recycle()
+                        lastDims = Pair(nw, nh)
+                        if (data.size.toLong() <= targetBytes) return Pair(data, lastDims)
+                        sc *= 0.80f
+                    }
+                    return Pair(data, lastDims)
+                }
+                return Pair(if (allowPad) padPng(data, targetBytes) else data, Pair(work.width, work.height))
+            }
+            val q95 = encode(work, fmt, 95)
+            if (q95.size.toLong() <= targetBytes) {
+                var best = encode(work, fmt, 100); var dims = Pair(work.width, work.height)
+                if (best.size.toLong() > targetBytes) {
+                    var lo = 95; var hi = 100; best = q95
+                    while (lo <= hi) {
+                        val mid = (lo + hi) / 2; val b = encode(work, fmt, mid)
+                        if (b.size.toLong() <= targetBytes) { best = b; lo = mid + 1 } else hi = mid - 1
+                    }
+                    return Pair(best, dims)
+                }
+                if (fmt == OutFormat.WEBP && best.size.toLong() < targetBytes && Build.VERSION.SDK_INT >= 30) {
+                    val ll = encodeWebpLossless(work)
+                    if (ll.size.toLong() <= targetBytes && ll.size > best.size) best = ll
+                }
+                val factor = (2400f / max(work.width, work.height)).coerceAtMost(2.0f)
+                if (best.size.toLong() < targetBytes && factor > 1.08f) {
+                    val uw = (work.width * factor).roundToInt(); val uh = (work.height * factor).roundToInt()
+                    val up = Bitmap.createScaledBitmap(work, uw, uh, true); val up100 = encode(up, fmt, 100)
+                    if (up100.size.toLong() <= targetBytes && up100.size > best.size) { best = up100; dims = Pair(uw, uh) }
+                    else if (up100.size.toLong() > targetBytes) {
+                        var lo = 60; var hi = 99
+                        while (lo <= hi) {
+                            val mid = (lo + hi) / 2; val b = encode(up, fmt, mid)
+                            if (b.size.toLong() <= targetBytes) { best = b; dims = Pair(uw, uh); lo = mid + 1 } else hi = mid - 1
+                        }
+                    }
+                    if (up !== work) up.recycle()
+                }
+                if (allowPad && fmt == OutFormat.JPG && best.size.toLong() < targetBytes) best = padJpeg(best, targetBytes)
+                return Pair(best, dims)
+            }
+            var lo = 5; var hi = 95; var best: ByteArray? = null
+            while (lo <= hi) {
+                val mid = (lo + hi) / 2; val b = encode(work, fmt, mid)
+                if (b.size.toLong() <= targetBytes) { best = b; lo = mid + 1 } else hi = mid - 1
+            }
+            if (best != null) return Pair(best, Pair(work.width, work.height))
+            var sc = 0.80f; var lastEnc = encode(work, fmt, 5); var lastDims = Pair(0, 0)
+            while (sc >= 0.04f) {
+                val nw = (work.width * sc).roundToInt().coerceAtLeast(32); val nh = (work.height * sc).roundToInt().coerceAtLeast(32)
+                if (nw == lastDims.first && nh == lastDims.second) break
+                val sb = Bitmap.createScaledBitmap(work, nw, nh, true); val minEnc = encode(sb, fmt, 10)
+                if (minEnc.size.toLong() <= targetBytes) {
+                    var sLo = 10; var sHi = 90; var sBest = minEnc
+                    while (sLo <= sHi) {
+                        val mid = (sLo + sHi) / 2; val b = encode(sb, fmt, mid)
+                        if (b.size.toLong() <= targetBytes) { sBest = b; sLo = mid + 1 } else sHi = mid - 1
+                    }
+                    if (sb !== work) sb.recycle()
+                    return Pair(sBest, Pair(nw, nh))
+                }
+                lastEnc = minEnc; lastDims = Pair(nw, nh)
+                if (sb !== work) sb.recycle()
+                sc *= 0.80f
+            }
+            return Pair(lastEnc, Pair(lastDims.first.coerceAtLeast(32), lastDims.second.coerceAtLeast(32)))
+        } finally { if (ownsWork) work.recycle() }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun encode(bmp: Bitmap, fmt: OutFormat, q: Int): ByteArray {
+        val cf = when (fmt) {
+            OutFormat.PNG -> Bitmap.CompressFormat.PNG
+            OutFormat.WEBP -> if (Build.VERSION.SDK_INT >= 30) Bitmap.CompressFormat.WEBP_LOSSY else Bitmap.CompressFormat.WEBP
+            else -> Bitmap.CompressFormat.JPEG
+        }
+        return ByteArrayOutputStream().also { bmp.compress(cf, q.coerceIn(1, 100), it) }.toByteArray()
+    }
+
+    private fun encodeWebpLossless(bmp: Bitmap): ByteArray = ByteArrayOutputStream().also {
+        if (Build.VERSION.SDK_INT >= 30) bmp.compress(Bitmap.CompressFormat.WEBP_LOSSLESS, 100, it)
+    }.toByteArray()
+
+    private fun padJpeg(data: ByteArray, targetBytes: Long): ByteArray {
+        var rem = (targetBytes - data.size).toInt()
+        if (rem < 4 || data.size < 4 || (data[0].toInt() and 0xFF) != 0xFF || (data[1].toInt() and 0xFF) != 0xD8) return data
+        var pos = 2
+        while (pos + 4 <= data.size && (data[pos].toInt() and 0xFF) == 0xFF) {
+            val m = data[pos + 1].toInt() and 0xFF
+            if (m in 0xE0..0xEF) {
+                val len = ((data[pos + 2].toInt() and 0xFF) shl 8) or (data[pos + 3].toInt() and 0xFF)
+                if (len < 2 || pos + 2 + len > data.size) break
+                pos += 2 + len
+            } else break
+        }
+        val out = ByteArrayOutputStream(targetBytes.toInt().coerceAtLeast(data.size))
+        out.write(data, 0, pos)
+        while (rem >= 4) {
+            val payload = if (rem > 65537) 65500 else rem - 4; val segLen = payload + 2
+            out.write(0xFF); out.write(0xFE); out.write((segLen ushr 8) and 0xFF); out.write(segLen and 0xFF)
+            out.write(ByteArray(payload) { 0x20 }); rem -= (payload + 4)
+        }
+        out.write(data, pos, data.size - pos)
+        return out.toByteArray()
+    }
+
+    private fun padPng(data: ByteArray, targetBytes: Long): ByteArray {
+        val diff = (targetBytes - data.size).toInt()
+        if (diff < 20 || data.size < 20) return data
+        val pos = data.size - 12
+        val type = byteArrayOf('t'.code.toByte(), 'E'.code.toByte(), 'X'.code.toByte(), 't'.code.toByte())
+        val prefix = "Comment\u0000".toByteArray(Charsets.US_ASCII)
+        val payload = ByteArray(diff - 12) { 0x20 }
+        System.arraycopy(prefix, 0, payload, 0, prefix.size)
+        val crcVal = CRC32().apply { update(type); update(payload) }.value.toInt()
+        return ByteArrayOutputStream(data.size + diff).apply {
+            write(data, 0, pos); writeIntBE(this, payload.size); write(type); write(payload); writeIntBE(this, crcVal); write(data, pos, 12)
+        }.toByteArray()
+    }
+
+    private fun writeIntBE(out: ByteArrayOutputStream, v: Int) {
+        out.write((v ushr 24) and 0xFF); out.write((v ushr 16) and 0xFF); out.write((v ushr 8) and 0xFF); out.write(v and 0xFF)
+    }
+
+    private fun padPdf(jpegs: List<Pair<ByteArray, Pair<Int, Int>>>, targetBytes: Long): ByteArray {
+        var pdf = writePdf(jpegs, 0); if (targetBytes <= pdf.size + 4) return pdf
+        var extra = (targetBytes - pdf.size - 3).toInt()
+        repeat(3) {
+            if (extra <= 0) return pdf
+            pdf = writePdf(jpegs, extra); val diff = (targetBytes - pdf.size).toInt()
+            if (diff == 0) return pdf; extra += diff
+        }
+        return pdf
+    }
+
+    private fun writePdf(jpegs: List<Pair<ByteArray, Pair<Int, Int>>>, padSpaces: Int): ByteArray {
+        val n = jpegs.size; val total = 2 + n * 3; val off = IntArray(total + 1); val out = ByteArrayOutputStream()
+        fun s(t: String) = out.write(t.toByteArray(Charsets.US_ASCII))
+        fun obj(id: Int, fn: () -> Unit) { off[id] = out.size(); s("$id 0 obj\n"); fn(); s("\nendobj\n") }
+        s("%PDF-1.4\n"); obj(1) { s("<< /Type /Catalog /Pages 2 0 R >>") }
+        obj(2) { s("<< /Type /Pages /Kids [ ${(0 until n).joinToString(" ") { "${5 + it * 3} 0 R" }} ] /Count $n >>") }
+        for (i in 0 until n) {
+            val (jpg, d) = jpegs[i]; val imgId = 3 + i * 3; val cId = 4 + i * 3; val pId = 5 + i * 3
+            val pw = d.first.coerceAtLeast(1); val ph = d.second.coerceAtLeast(1)
+            val pageW = 595; val pageH = (595f * ph / pw).roundToInt().coerceAtLeast(100)
+            obj(imgId) { s("<< /Type /XObject /Subtype /Image /Width $pw /Height $ph /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpg.size} >>\nstream\n"); out.write(jpg); s("\nendstream") }
+            val cmd = "q $pageW 0 0 $pageH 0 0 cm /Im0 Do Q"
+            obj(cId) { s("<< /Length ${cmd.length} >>\nstream\n$cmd\nendstream") }
+            obj(pId) { s("<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 $pageW $pageH ] /Resources << /XObject << /Im0 $imgId 0 R >> >> /Contents $cId 0 R >>") }
+        }
+        if (padSpaces > 0) { s("\n%"); out.write(ByteArray(padSpaces) { 0x20 }); s("\n") }
+        val xp = out.size(); s("xref\n0 ${total + 1}\n0000000000 65535 f \n")
+        for (id in 1..total) s(String.format(Locale.US, "%010d 00000 n \n", off[id]))
+        s("trailer\n<< /Size ${total + 1} /Root 1 0 R >>\nstartxref\n$xp\n%%EOF\n")
+        return out.toByteArray()
+    }
+
+    private fun saveBytes(fileName: String, mime: String, bytes: ByteArray): SavedFile? {
+        if (Build.VERSION.SDK_INT >= 29) {
+            val cv = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName); put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/ImageConvert"); put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv) ?: return null
+            val ok = try { contentResolver.openOutputStream(uri)?.use { it.write(bytes); true } ?: false } catch (e: Exception) { false }
+            if (!ok) { contentResolver.delete(uri, null, null); return null }
+            cv.clear(); cv.put(MediaStore.Downloads.IS_PENDING, 0); contentResolver.update(uri, cv, null, null)
+            return SavedFile(uri, fileName, mime, bytes.size.toLong(), "Downloads/ImageConvert/$fileName")
+        }
+        return SavedFile(null, fileName, mime, bytes.size.toLong(), "Tap 'Save Copy' to save", bytes)
+    }
+
+    private fun openFile(sf: SavedFile) {
+        val u = sf.uri ?: return
+        try { startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(u, sf.mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) } catch (e: Exception) { toast("Is file type ke liye viewer app nahi mila.") }
+    }
+
+    private fun shareFile(sf: SavedFile) {
+        val u = sf.uri ?: return
+        startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type = sf.mime; putExtra(Intent.EXTRA_STREAM, u); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) }, "Share ${sf.name}"))
+    }
+
+    private fun decodeBitmap(uri: Uri, maxSide: Int): Bitmap? {
+        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) }
+        if (o.outWidth <= 0 || o.outHeight <= 0) return null
+        var s = 1; while (o.outWidth / s > maxSide || o.outHeight / s > maxSide) s *= 2
+        val raw = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = s; inPreferredConfig = Bitmap.Config.ARGB_8888 }) } ?: return null
+        val deg = try { contentResolver.openInputStream(uri)?.use { when (ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) { ExifInterface.ORIENTATION_ROTATE_90 -> 90f; ExifInterface.ORIENTATION_ROTATE_180 -> 180f; ExifInterface.ORIENTATION_ROTATE_270 -> 270f; else -> 0f } } ?: 0f } catch (e: Exception) { 0f }
+        if (deg == 0f) return raw
+        val rot = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, Matrix().apply { postRotate(deg) }, true)
+        if (rot !== raw) raw.recycle(); return rot
+    }
+
+    private fun flattenWhite(src: Bitmap): Bitmap = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888).also { Canvas(it).apply { drawColor(Color.WHITE); drawBitmap(src, 0f, 0f, null) } }
+    private fun isPdf(uri: Uri) = (contentResolver.getType(uri)?.contains("pdf", true) == true) || getDisplayName(uri).lowercase(Locale.US).endsWith(".pdf")
+    private fun getDisplayName(uri: Uri) = try { contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "file" } catch (e: Exception) { "file" }
+    private fun getUriSize(uri: Uri) = try { contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { if (it.moveToFirst()) it.getLong(0) else 0L } ?: 0L } catch (e: Exception) { 0L }
+    private fun sanitize(s: String) = s.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(24).ifEmpty { "image" }
+    private fun fmtSize(b: Long) = if (b >= 1024L * 1024L) String.format(Locale.US, "%.2f MB", b / 1048576.0) else String.format(Locale.US, "%.1f KB", b / 1024.0)
+    private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
+    private fun row() = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+    private fun col() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    private fun space(h: Int) = View(this).apply { layoutParams = LinearLayout.LayoutParams(1, dp(h)) }
+    private fun card() = col().apply { background = roundRect(cardColor(), 14, borderColor()); setPadding(dp(14), dp(14), dp(14), dp(14)); layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(12) } }
+    private fun tv(t: String, sp: Float, c: Int, bold: Boolean = false) = TextView(this).apply { text = t; setTextSize(TypedValue.COMPLEX_UNIT_SP, sp); setTextColor(c); if (bold) typeface = Typeface.DEFAULT_BOLD }
+    private fun chip(label: String, active: Boolean, fn: () -> Unit) = tv(label, 13f, if (active) Color.WHITE else textColor(), true).apply { gravity = Gravity.CENTER; background = roundRect(if (active) accent else bgColor(), 10, if (active) 0 else borderColor()); setPadding(dp(12), dp(9), dp(12), dp(9)); setOnClickListener { fn() } }
+    private fun bigBtn(label: String, bg: Int, fg: Int, fn: () -> Unit) = tv(label, 15f, fg, true).apply { gravity = Gravity.CENTER; background = roundRect(bg, 12, 0); setPadding(dp(16), dp(14), dp(16), dp(14)); setOnClickListener { fn() } }
+    private fun roundRect(fill: Int, r: Int, stroke: Int) = GradientDrawable().apply { setColor(fill); cornerRadius = dp(r).toFloat(); if (stroke != 0) setStroke(1, stroke) }
+
+    companion object {
+        private const val REQ_PICK = 101
+        private const val REQ_SAVE_COPY = 102
+    }
+                   }
+                   
